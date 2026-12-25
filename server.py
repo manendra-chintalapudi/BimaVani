@@ -12,18 +12,26 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from documents import CATALOG, LIMIT, extract, search
 
 ROOT = Path(__file__).parent
-load_dotenv(ROOT / ".env")
+HOSTED = os.getenv("VERCEL") == "1"
+if not HOSTED: load_dotenv(ROOT / ".env")
 KEY = os.getenv("SARVAM_API_KEY","").strip()
 LANGS = {"en-IN":"English","te-IN":"Telugu","hi-IN":"Hindi","ta-IN":"Tamil","kn-IN":"Kannada",
          "ml-IN":"Malayalam","bn-IN":"Bengali","mr-IN":"Marathi","gu-IN":"Gujarati","pa-IN":"Punjabi","od-IN":"Odia"}
 library = {}
-if CATALOG.exists():
+if HOSTED:
+    library = {
+        "example-amber": {"name":"Amber · fictional example", "pages":[
+            "Amber (fictional policy for testing). Hospitalisation coverage: up to ₹5 lakh per year for eligible inpatient treatment. Room rent limit: ₹4,000 per day. Waiting periods: 30 days for most illnesses and 24 months for pre-existing conditions. Accidental injuries are exempt from the initial waiting period. Exclusions: cosmetic treatment and routine dental care."]},
+        "example-jasmin": {"name":"Jasmine · fictional example", "pages":[
+            "Jasmine (fictional policy for testing). Hospitalisation coverage: up to ₹8 lakh per year for eligible inpatient treatment. Room rent limit: one standard private room. Waiting periods: 30 days for most illnesses and 36 months for pre-existing conditions. Accidental injuries are exempt from the initial waiting period. Exclusions: cosmetic treatment and routine vision checks."]}
+    }
+elif CATALOG.exists():
     with gzip.open(CATALOG,"rt",encoding="utf8") as stream:
         library = json.load(stream)
 uploads = {}
 lock = threading.Lock()
 app = FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
-app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1","testserver"])
+if not HOSTED: app.add_middleware(TrustedHostMiddleware,allowed_hosts=["localhost","127.0.0.1","testserver"])
 
 @app.middleware("http")
 async def protect(request: Request, call_next):
@@ -33,7 +41,7 @@ async def protect(request: Request, call_next):
             return Response(status_code=403)
         if request.method != "GET" and request.headers.get("x-bimavani") != "1":
             return Response(status_code=403)
-        limit = LIMIT+65536 if request.url.path == "/api/upload" else 5*1024**2
+        limit = (LIMIT+65536 if request.url.path == "/api/upload" else 5*1024**2) if not HOSTED else 4350000
         if int(request.headers.get("content-length","0")) > limit:
             return Response(status_code=413)
     response = await call_next(request)
@@ -59,14 +67,16 @@ def info(uid,doc):
 
 @app.get("/api/config")
 def config():
-    return {"ready":bool(KEY),"library":[info(k,d) for k,d in library.items()]}
+    return {"hosted":HOSTED,"ready":bool(KEY),"library":[info(k,d) for k,d in library.items()]}
 
 @app.post("/api/upload")
 def upload(file: UploadFile):
     expire()
     try:
         name = re.split(r"[/\\]",file.filename or "")[-1][:220]
-        doc = extract(name,file.file.read(LIMIT+1))
+        raw = file.file.read(LIMIT+1)
+        if HOSTED and len(raw)>4194304: raise ValueError("Choose a file up to 4 MB.")
+        doc = extract(name,raw)
     except (UnicodeError, OSError):
         raise HTTPException(422,"Could not read this file. Use a searchable PDF or UTF-8 text.")
     except ValueError as e:
@@ -74,6 +84,10 @@ def upload(file: UploadFile):
     except Exception:
         raise HTTPException(422,"Could not open this file. Check for corruption or password protection.")
     uid = secrets.token_urlsafe(24)
+    if HOSTED:
+        if len(json.dumps(doc["pages"],ensure_ascii=False).encode())>3400000:
+            raise HTTPException(413,"Too much extracted text. Split this file into smaller parts.")
+        return {**info(uid,doc),"pages":doc["pages"]}
     with lock:
         if len(uploads)>=30:
             raise HTTPException(429,"Remove an older chat or document to make room.")
@@ -111,7 +125,12 @@ def complete(system, payload, maximum=920):
     except (IndexError,KeyError,TypeError,AttributeError,ValueError):
         raise HTTPException(502,"Sarvam returned an incomplete answer. Try a shorter question.")
 
+class Attachment(BaseModel):
+    name: str = Field(min_length=1,max_length=220)
+    pages: list[str] = Field(min_length=1,max_length=400)
+
 class Question(BaseModel):
+    attachments: list[Attachment] = Field(default_factory=list,max_length=4)
     question: str = Field(min_length=1,max_length=2500)
     documents: list[str] = Field(default_factory=list,max_length=4)
     history: list[str] = Field(default_factory=list,max_length=8)
@@ -137,7 +156,11 @@ def chat(q: Question):
     lang = language(q.language)
     if not q.question.strip(): raise HTTPException(422,"Ask a question.")
     expire()
-    docs=[]
+    if len(q.attachments)+len(q.documents)>4 or (q.attachments and not HOSTED):
+        raise HTTPException(422,"Choose up to four documents.")
+    docs=[a.model_dump() for a in q.attachments]
+    if sum(len(t) for d in docs for t in d["pages"])>3000000:
+        raise HTTPException(413,"Too much text. Remove a document and try again.")
     with lock:
         for uid in dict.fromkeys(q.documents):
             if uid in library: docs.append(library[uid])
@@ -209,7 +232,7 @@ def speak(q: Speech):
     except (KeyError,TypeError,IndexError,ValueError):
         raise HTTPException(502,"No playable audio received. Please retry.")
 
-if (ROOT / "out").exists():
+if not HOSTED and (ROOT / "out").exists():
     app.mount("/",StaticFiles(directory=ROOT/"out",html=True))
 
 if __name__=="__main__":

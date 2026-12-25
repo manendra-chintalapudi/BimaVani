@@ -1,0 +1,12 @@
+.env*
+.git/
+.next/
+.venv/
+node_modules/
+out/
+__pycache__/
+*.pdf
+*.doc
+*.docx
+*.tsbuildinfo
+data/

@@ -4,8 +4,11 @@ import { Mic, MicOff, Square, X, Volume2 } from "lucide-react";
 
 export async function api(path: string, body?: object, method = body ? "POST" : "GET") {
   const form = body instanceof FormData;
+  const payload = form ? body : JSON.stringify(body);
+  if(typeof payload==="string" && new Blob([payload]).size > 4300000)
+    throw new Error("Too much text to send. Remove a document or split it into smaller parts.");
   const response = await fetch("/api/"+path, {method, headers: {"X-BimaVani":"1", ...(!form && body ? {"Content-Type":"application/json"} : {})},
-    body: form ? body : JSON.stringify(body)});
+    body: payload});
   if (!response.ok) {
     const data = await response.json().catch(()=>({}));
     throw new Error(typeof data.detail === "string" ? data.detail : "Request failed. Check the file or message and try again.");
